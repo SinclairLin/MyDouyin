@@ -26,15 +26,25 @@ type Live struct {
 	player, item, out objc.ID
 	release           func()
 
-	mu       sync.Mutex // Close against a Next on the player's goroutine
-	closed   bool
-	last     float64 // the host time of the last picture handed out
-	vod      bool
-	paused   bool
-	speed    float32
-	seekDone *atomic.Bool
-	frame    *image.RGBA
+	mu         sync.Mutex // Close against a Next on the player's goroutine
+	closed     bool
+	last       float64 // the host time of the last picture handed out
+	vod        bool
+	paused     bool
+	speed      float32
+	seekDone   *atomic.Bool
+	lastResume time.Time
+	frame      *image.RGBA
 }
+
+const (
+	avPlayerItemStatusReady  = 1
+	avPlayerItemStatusFailed = 2
+	avTimeControlPaused      = 0
+	vodEOFSlack              = 50 * time.Millisecond
+	silentResumeCooldown     = 750 * time.Millisecond
+	silentResumeRetry        = 2 * time.Second
+)
 
 var (
 	liveOnce         sync.Once
@@ -177,8 +187,9 @@ func (l *Live) Play() {
 	defer autorelease()()
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	if !l.closed && (l.vod || l.paused) {
+	if !l.closed && (l.vod || l.paused || objc.Send[float32](l.player, sel("rate")) == 0) {
 		l.paused = false
+		l.lastResume = time.Time{}
 		if l.seekDone == nil {
 			l.player.Send(sel("setRate:"), l.speed)
 		}
@@ -190,6 +201,7 @@ func (l *Live) Pause() {
 	defer l.mu.Unlock()
 	if !l.closed {
 		l.paused = true
+		l.lastResume = time.Time{}
 		l.player.Send(sel("pause"))
 	}
 }
@@ -291,7 +303,8 @@ func (l *Live) poll(deadline *time.Time) (ui.VideoFrame, error, bool) {
 	if l.closed {
 		return ui.VideoFrame{}, io.EOF, true
 	}
-	if objc.Send[int](l.item, sel("status")) == 2 { // failed
+	status := objc.Send[int](l.item, sel("status"))
+	if status == avPlayerItemStatusFailed {
 		return ui.VideoFrame{}, itemError(l.item), true
 	}
 	if l.seekDone != nil && l.seekDone.Load() {
@@ -301,10 +314,36 @@ func (l *Live) poll(deadline *time.Time) (ui.VideoFrame, error, bool) {
 		}
 	}
 	at := objc.Send[cmTime](l.player, sel("currentTime"))
+	tcs := objc.Send[int](l.player, sel("timeControlStatus"))
+	rate := objc.Send[float32](l.player, sel("rate"))
 	if l.vod && !l.paused && l.seekDone == nil {
 		end := objc.Send[cmTime](l.item, sel("duration"))
-		if at.valid() && end.valid() && at.dur() >= end.dur() {
-			return ui.VideoFrame{}, io.EOF, true
+		if at.valid() && end.valid() && end.dur() > 0 {
+			atDur, endDur := at.dur(), end.dur()
+			if atDur >= endDur || (tcs == avTimeControlPaused && rate == 0 && atDur+vodEOFSlack >= endDur) {
+				return ui.VideoFrame{}, io.EOF, true
+			}
+		}
+	}
+	// With automaticallyWaitsToMinimizeStalling disabled on VOD (or after OS
+	// audio/sleep interruptions on VOD/live), AVPlayer can drop rate to 0 and
+	// stay silently paused even after data is ready again. Resume it unless
+	// the user explicitly paused.
+	if !l.paused && l.seekDone == nil && status == avPlayerItemStatusReady && tcs == avTimeControlPaused && rate == 0 {
+		now := time.Now()
+		if l.lastResume.IsZero() || now.Sub(l.lastResume) >= silentResumeCooldown {
+			canResume := !l.vod ||
+				objc.Send[bool](l.item, sel("isPlaybackLikelyToKeepUp")) ||
+				!objc.Send[bool](l.item, sel("isPlaybackBufferEmpty")) ||
+				(!l.lastResume.IsZero() && now.Sub(l.lastResume) >= silentResumeRetry)
+			if canResume {
+				l.lastResume = now
+				if l.vod {
+					l.player.Send(sel("setRate:"), l.speed)
+				} else {
+					l.player.Send(sel("playImmediatelyAtRate:"), l.speed)
+				}
+			}
 		}
 	}
 	if l.paused {

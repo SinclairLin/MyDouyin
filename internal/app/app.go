@@ -31,15 +31,22 @@ import (
 type slot struct {
 	v dy.Video
 	players
-	loading bool
-	cached  bool // seeded from disk fast-start cache: refresh PlayURL before playing
-	cancel  context.CancelFunc
-	loadGen int
+	loading     bool
+	cached      bool // seeded from disk fast-start cache: refresh PlayURL before playing
+	needRefresh bool // refresh VOD PlayURL before reopening (e.g. after mid-playback CDN expiry)
+	cancel      context.CancelFunc
+	loadGen     int
 	gone        bool // dropped while loading: close what arrives
 	err         error
 	liveFreshAt time.Time // when LiveRoom last refreshed this live slot's streams
 	liveFrom    int       // the first of liveCandidates to open: those before showed no picture
 	saved       string    // what saving to Downloads came to: "" before the click
+
+	hadPicture     bool        // true once playback showed a frame (or audio in 听抖音)
+	healthyAt      time.Time   // when uninterrupted playback started on the current player
+	reconnects     int         // consecutive auto-reconnect attempts since last healthy window
+	reconnectAt    time.Time   // when the scheduled auto-reconnect fires
+	reconnectTimer *time.Timer // cancels pending auto-reconnect on release/close
 
 	liking, saving bool // a like or a save of it on its way to Douyin
 
@@ -336,8 +343,13 @@ type app struct {
 	keepAwake func(reason string, display bool) (release func())
 	// awake releases what keeps the computer awake while a video plays,
 	// which also kept the display on if awakeDisplay (syncAwake).
-	awake        func()
-	awakeDisplay bool
+	awake          func()
+	awakeDisplay   bool
+	lastViewAt     time.Time
+	pumpStop       chan struct{}
+	powerUnsubs    []func()
+	nowFunc        func() time.Time
+	reconnectDelay func(attempt int) time.Duration
 
 	listen   bool    // 听抖音: the cover in the picture's place, the sound on
 	moreOpen bool    // the rail's 更多 menu
@@ -1394,6 +1406,7 @@ func (a *app) hold(s *slot) {
 	if a.held != nil && a.held != s {
 		a.release(a.held)
 	}
+	s.cancelReconnect()
 	a.held = s
 	s.pause()
 }
@@ -1575,7 +1588,7 @@ func (a *app) prepare(s *slot) {
 	ctx, cancel := context.WithCancel(context.Background())
 	s.cancel = cancel
 	s.loadGen++
-	gen, v, quality, resume, from, cached := s.loadGen, s.v, a.quality, s.resume, s.liveFrom, s.cached
+	gen, v, quality, resume, from, cached, needRefresh := s.loadGen, s.v, a.quality, s.resume, s.liveFrom, s.cached, s.needRefresh
 	var fetchLive func(context.Context, string) (dy.Video, error)
 	if v.Live != nil {
 		quality = a.liveQuality
@@ -1589,7 +1602,7 @@ func (a *app) prepare(s *slot) {
 		}
 	}
 	var preload *media.WarmVideo
-	if v.Live == nil && a.preload.slot == s && a.preload.url == videoQuality(v, quality).URL {
+	if v.Live == nil && !needRefresh && a.preload.slot == s && a.preload.url == videoQuality(v, quality).URL {
 		preload = a.preload.asset
 		a.preload = nextVideo{}
 	}
@@ -1597,7 +1610,7 @@ func (a *app) prepare(s *slot) {
 		var fresh *dy.Video
 		var freshAt time.Time
 		var refreshedVideo *dy.Video
-		if cached && v.Live == nil && v.ID != "" && v.PlayURL == "" && a.c != nil {
+		if ((cached && v.PlayURL == "") || needRefresh) && v.Live == nil && v.ID != "" && a.c != nil {
 			if fv, ferr := a.c.Video(v.ID); ferr == nil && fv.PlayURL != "" {
 				v = fv
 				refreshedVideo = &fv
@@ -1632,7 +1645,7 @@ func (a *app) prepare(s *slot) {
 			}
 		}
 		pl, err := a.build(ctx, v, quality, resume, from, preload)
-		if err != nil && cached && refreshedVideo == nil && v.Live == nil && v.ID != "" && a.c != nil && ctx.Err() == nil {
+		if err != nil && refreshedVideo == nil && v.Live == nil && v.ID != "" && a.c != nil && ctx.Err() == nil {
 			if fv, ferr := a.c.Video(v.ID); ferr == nil && fv.PlayURL != "" {
 				v = fv
 				refreshedVideo = &fv
@@ -1669,7 +1682,7 @@ func (a *app) prepare(s *slot) {
 			if refreshedVideo != nil {
 				s.v = *refreshedVideo
 			}
-			s.cached = false
+			s.cached, s.needRefresh = false, false
 			s.loading, s.cancel = false, nil
 			cancel()
 			s.players, s.err = pl, err
@@ -1990,8 +2003,10 @@ func (a *app) switchStream(s *slot) bool {
 	vp := s.vp
 	a.post(func() {
 		if s.vp == vp {
+			hadPicture, reconnects := s.hadPicture, s.reconnects
 			s.liveFrom = s.stream + 1
 			a.release(s)
+			s.hadPicture, s.reconnects = hadPicture, reconnects
 			a.prepare(s)
 		}
 	})
@@ -2003,6 +2018,8 @@ func (a *app) release(s *slot) {
 	if a.held == s {
 		a.held = nil
 	}
+	s.cancelReconnect()
+	s.hadPicture, s.healthyAt, s.reconnects, s.needRefresh = false, time.Time{}, 0, false
 	s.gone = s.loading
 	if s.cancel != nil {
 		s.cancel()
@@ -2055,8 +2072,10 @@ func (a *app) syncAwake() {
 	switch {
 	case a.mode == modeDouyin:
 		if p := a.cur(); p.plays() && p.idx < len(p.list) {
-			vp := p.list[p.idx].vp
-			on, display = vp != nil && vp.Playing(), !a.listen
+			s := p.list[p.idx]
+			vp := s.vp
+			on = (vp != nil && vp.Playing()) || (!a.paused && s.reconnecting())
+			display = !a.listen
 		}
 	case a.hgPlaying() && a.hg.player != nil:
 		vp := a.hg.player.pl.vp
@@ -2387,6 +2406,7 @@ func Run() error {
 			Content:              ui.View(a.view),
 		})
 		a.win.OnClosed(func() {
+			a.stopPlaybackKeepAlive()
 			a.hgClose()
 			a.keepWatched()
 			a.preload.close()
@@ -2410,6 +2430,7 @@ func Run() error {
 		} else {
 			a.startDouyinServices()
 		}
+		a.startPlaybackKeepAlive()
 		a.watchUpdates()
 		mygo.Theme.OnUpdated(func() { a.post(func() {}) })
 		if dir := os.Getenv("DY_SHOT"); dir != "" {

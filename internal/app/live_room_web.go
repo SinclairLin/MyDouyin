@@ -14,8 +14,20 @@ import (
 )
 
 // The official live page owns the push connection and its acknowledgements.
+// Keep the hidden guest page visibly active so Douyin's idle-pause logic does
+// not tear down the live push WebSocket after several minutes without input.
 const liveBridge = `
 if (location.origin === 'https://live.douyin.com') {
+  try {
+    Object.defineProperty(document, 'hidden', { get: () => false, configurable: true });
+    Object.defineProperty(document, 'visibilityState', { get: () => 'visible', configurable: true });
+    document.addEventListener('visibilitychange', e => e.stopImmediatePropagation(), true);
+  } catch {}
+  setInterval(() => {
+    try {
+      document.dispatchEvent(new MouseEvent('mousemove', { bubbles: true, clientX: 2, clientY: 2 }));
+    } catch {}
+  }, 60000);
   const frames = [];
   let opened = false, last = 0;
   window.myDouyinLive = () => ({opened, last, frames: frames.splice(0)});
@@ -90,8 +102,17 @@ func (a *app) readGuestLiveRoom(ctx context.Context, chat *liveRoomView) {
 	if page == nil {
 		return
 	}
+	var (
+		roomURL           = liveRoomURL(chat.room.WebRID)
+		disconnectedSince time.Time
+		lastReload        time.Time
+	)
 	a.readLiveRoom(ctx, chat, func(call context.Context) ([]dy.LiveMessage, time.Duration, error) {
-		const interval = 500 * time.Millisecond
+		const (
+			interval       = 500 * time.Millisecond
+			reloadAfter    = 60 * time.Second
+			reloadCooldown = 45 * time.Second
+		)
 		value, err := page.EvalContext(call, `return JSON.stringify(window.myDouyinLive?.() ?? null)`)
 		var batch struct {
 			Opened bool
@@ -109,8 +130,22 @@ func (a *app) readGuestLiveRoom(ctx context.Context, chat *liveRoomView) {
 			}
 		}
 		if !batch.Opened || time.Since(time.UnixMilli(batch.Last)) >= 40*time.Second {
+			now := time.Now()
+			if disconnectedSince.IsZero() {
+				disconnectedSince = now
+			}
+			if now.Sub(disconnectedSince) >= reloadAfter && (lastReload.IsZero() || now.Sub(lastReload) >= reloadCooldown) {
+				lastReload = now
+				disconnectedSince = now
+				a.call(func() {
+					if a.liveChat == chat && chat.view != nil && ctx.Err() == nil {
+						_ = chat.view.Page().LoadURL(roomURL)
+					}
+				})
+			}
 			return messages, interval, errors.New("dy: live push not connected")
 		}
+		disconnectedSince = time.Time{}
 		return messages, interval, nil
 	})
 }

@@ -62,6 +62,7 @@ var (
 )
 
 func (a *app) view(c *ui.Context) {
+	a.lastViewAt = a.now()
 	pal = paletteFor(a.orbitIsDark(), a.mode)
 	t := onOff(pal.dark, baseDark, baseLight)
 	t.Background, t.Text, t.TextMuted = ui.Color{}, pal.text, pal.muted
@@ -82,7 +83,7 @@ func (a *app) view(c *ui.Context) {
 	} else {
 		a.mainVideo.off = giftOpen || a.group.open || a.picViewer.open || a.upd.dialogOpen || a.loginOpen && a.login.verify && a.web.v != nil
 	}
-	a.syncAwake()
+	defer a.syncAwake()
 	t.Accent, t.AccentText = pal.accent, white
 	t.Inverse, t.InverseText = onOff(pal.dark, white, ui.Hex("#11141e")), onOff(pal.dark, ui.Hex("#11141e"), white) // toasts': by default the text is the Background, clear here
 	t.Selection = pal.accent.Alpha(0.35)
@@ -871,7 +872,8 @@ func (a *app) stage(c *ui.Context, p *page) {
 			}
 		})
 		if !a.switchStream(s) {
-			a.playbackStatus(c, s)
+			reconnecting := a.maintainPlayback(s, a.now())
+			a.playbackStatus(c, s, reconnecting)
 		}
 		at := time.Duration(0)
 		if s.vp != nil { // the sound's clock, or the picture's for a video without
@@ -995,12 +997,12 @@ func listFoot(c *ui.Context) {
 		Gradient(pal.raised.Alpha(0), pal.raised, 180).PassThrough()
 }
 
-func (a *app) playbackStatus(c *ui.Context, s *slot) {
+func (a *app) playbackStatus(c *ui.Context, s *slot, reconnecting bool) {
 	err := s.err
 	if s.vp != nil && s.vp.Err() != nil {
 		err = s.vp.Err()
 	}
-	if err == nil {
+	if err == nil && !reconnecting {
 		return
 	}
 	msg := "视频暂时无法播放"
@@ -1009,6 +1011,10 @@ func (a *app) playbackStatus(c *ui.Context, s *slot) {
 		msg = "主播已下播"
 	case errors.Is(err, media.ErrNoSystemPlayer):
 		msg = "系统缺少媒体功能，Windows N 版需安装 Media Feature Pack"
+	case reconnecting && s.v.Live != nil:
+		msg = "直播断流，正在自动重连…"
+	case reconnecting:
+		msg = "播放中断，正在自动恢复…"
 	}
 	ui.Column(c.Key("playback-status")).Absolute().Top(0).Left(0).Right(0).Bottom(0).Center().Gap(12).PassThrough().Children(func() {
 		ui.Text(c, msg).FontSize(14).TextColor(white).PassThrough()
@@ -1273,6 +1279,7 @@ func (a *app) danmakuInput(c *ui.Context, s *slot) {
 // pipView is 小窗: the current video alone, which drags the window; under
 // the pointer a play button and a close one. Escape closes it.
 func (a *app) pipView(c *ui.Context) {
+	a.lastViewAt = a.now()
 	c.OnShortcut(0, ui.KeyEscape, func() { a.setPip(false); a.redraw() })
 	c.OnShortcut(0, ui.KeySpace, func() { a.toggle(); a.redraw() })
 	t := *ui.DarkTheme()

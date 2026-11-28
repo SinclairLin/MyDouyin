@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"douyin/internal/dy"
+	"github.com/ebitengine/purego/objc"
 	"github.com/egoist/mygo/ui"
 )
 
@@ -222,6 +223,74 @@ func TestVideoLoopsAndRecoversAfterHiddenGap(t *testing.T) {
 	}
 	if frame.Duration > 100*time.Millisecond {
 		t.Fatalf("hidden gap became a frozen frame: %v", frame.Duration)
+	}
+}
+
+func TestVideoRecoversFromSilentExternalPause(t *testing.T) {
+	path, err := filepath.Abs("../../testdata/silent.mp4")
+	if err != nil {
+		t.Fatal(err)
+	}
+	l, err := OpenNative(t.Context(), "file://"+path, nil, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+	if _, _, err := l.WaitReady(); err != nil {
+		t.Fatal(err)
+	}
+	l.Play()
+	// Wait until AVPlayer is actually playing.
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		l.mu.Lock()
+		r := objc.Send[float32](l.player, sel("rate"))
+		l.mu.Unlock()
+		if r > 0 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	// Simulate an unintended OS / buffer-underrun pause directly on AVPlayer
+	// without setting l.paused.
+	l.mu.Lock()
+	l.player.Send(sel("pause"))
+	l.mu.Unlock()
+
+	deadline = time.Now().Add(2 * time.Second)
+	resumed := false
+	for time.Now().Before(deadline) {
+		_, err := l.Frame()
+		if err != nil && err != io.EOF {
+			t.Fatal(err)
+		}
+		if err == io.EOF {
+			_ = l.Rewind()
+		}
+		l.mu.Lock()
+		r := objc.Send[float32](l.player, sel("rate"))
+		l.mu.Unlock()
+		if r > 0 {
+			resumed = true
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if !resumed {
+		t.Fatal("silent external pause on AVPlayer was not automatically resumed")
+	}
+
+	// Explicit user pause must NOT be resumed by poll.
+	l.Pause()
+	time.Sleep(50 * time.Millisecond)
+	if _, err := l.Frame(); err != nil {
+		t.Fatal(err)
+	}
+	l.mu.Lock()
+	r := objc.Send[float32](l.player, sel("rate"))
+	l.mu.Unlock()
+	if r != 0 {
+		t.Fatalf("explicit Pause was resumed unexpectedly: rate=%v", r)
 	}
 }
 

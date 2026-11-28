@@ -40,7 +40,11 @@ type streamPlayer struct {
 }
 
 // noPictureFor is how long a playing stream may show no new picture.
-const noPictureFor = 20 * time.Second
+// staleUpdateGap resets stall timing after a player has been dormant/held.
+const (
+	noPictureFor   = 20 * time.Second
+	staleUpdateGap = 5 * time.Second
+)
 
 var errNoPicture = errors.New("media: the stream sent no picture for 20 s")
 
@@ -69,12 +73,14 @@ func newNativePlayer(live *media.Live, loop bool) (*streamPlayer, error) {
 func (p *streamPlayer) Play() {
 	p.paused = false
 	p.lastUpdate = time.Time{}
+	p.hasPos = false
 	if p.engine != nil {
 		p.live.Play()
 	}
 }
 func (p *streamPlayer) Pause() {
 	p.paused = true
+	p.hasPos = false
 	if p.engine != nil {
 		p.live.Pause()
 	}
@@ -133,24 +139,29 @@ func (p *streamPlayer) fallback(reason error) {
 	p.waitFrom = time.Now()
 }
 
-// update also runs while listening with the picture hidden, so loops still happen.
+// update also runs while listening with the picture hidden or in background,
+// so loops, silent-pause recovery, and stall detection still happen.
 func (p *streamPlayer) update() {
 	if p.closed || (p.err != nil && !errors.Is(p.err, errNoPicture)) {
 		return
 	}
 	if p.engine != nil {
 		p.live.Sync()
+		p.watch(time.Now())
 		return
 	}
 	now := time.Now()
-	if p.paused || now.Sub(p.lastUpdate) > time.Second {
+	stale := p.lastUpdate.IsZero() || now.Sub(p.lastUpdate) > staleUpdateGap
+	if p.paused || stale || p.waitFrom.IsZero() {
 		p.waitFrom = now
+		p.hasPos = false
 	}
 	p.lastUpdate = now
 	f, err := p.live.Frame()
 	if err == io.EOF && p.loop {
 		err = p.live.Rewind()
 		p.waitFrom = now
+		p.hasPos = false
 	}
 	if err != nil {
 		p.err = err
@@ -166,35 +177,84 @@ func (p *streamPlayer) update() {
 		if errors.Is(p.err, errNoPicture) {
 			p.err = nil
 		}
-	} else if p.native && (p.layer == nil || p.layer.Ready() || p.layer.Hidden()) { // no pixels to wait for before mounting or while hidden
-		p.waitFrom = now
-		if errors.Is(p.err, errNoPicture) {
-			p.err = nil
-		}
+	} else if p.native {
+		hasLayer := p.layer != nil
+		ready := hasLayer && p.layer.Ready()
+		hidden := hasLayer && p.layer.Hidden()
+		p.watchNative(now, hasLayer, ready, hidden, p.live.Seeking(), p.live.Position(), stale)
 	} else if now.Sub(p.waitFrom) > noPictureFor {
 		p.err = errNoPicture
 	}
 }
 
+// watchNative tracks playback health for AVPlayerLayer streams: once ready (or
+// running audio-only while hidden), it verifies that the playback clock keeps
+// advancing instead of masking a frozen live stream behind a permanently ready
+// layer.
+func (p *streamPlayer) watchNative(now time.Time, hasLayer, ready, hidden, seeking bool, pos time.Duration, stale bool) {
+	if p.paused || stale || seeking || (hasLayer && hidden && !ready) {
+		p.waitFrom = now
+		p.hasPos = false
+		if errors.Is(p.err, errNoPicture) && (p.paused || seeking || (hasLayer && hidden && !ready)) {
+			p.err = nil
+		}
+		return
+	}
+	if hasLayer && !ready && !hidden {
+		// Waiting for the first picture on a visible native layer.
+		p.hasPos = false
+		if p.waitFrom.IsZero() {
+			p.waitFrom = now
+		}
+		if now.Sub(p.waitFrom) > noPictureFor {
+			p.err = errNoPicture
+		}
+		return
+	}
+	if !p.hasPos {
+		p.lastPos, p.hasPos = pos, true
+		p.waitFrom = now
+		if errors.Is(p.err, errNoPicture) {
+			p.err = nil
+		}
+		return
+	}
+	if pos != p.lastPos {
+		p.lastPos = pos
+		p.waitFrom = now
+		if errors.Is(p.err, errNoPicture) {
+			p.err = nil
+		}
+		return
+	}
+	if p.waitFrom.IsZero() {
+		p.waitFrom = now
+	}
+	if now.Sub(p.waitFrom) > noPictureFor {
+		p.err = errNoPicture
+	}
+}
+
 // watch fails an engine's player that has played where it shows with no
-// picture for noPictureFor: none yet, or a stream stuck buffering. MyGo
-// learns both only as it draws the player, so watch runs as video does.
+// picture for noPictureFor: none yet, or a stream stuck buffering or frozen.
 func (p *streamPlayer) watch(now time.Time) {
 	p.watchState(now, p.engine.Ready(), p.engine.Buffering(), p.engine.Position())
 }
 
 func (p *streamPlayer) watchState(now time.Time, ready, buffering bool, pos time.Duration) {
+	stale := p.lastUpdate.IsZero() || now.Sub(p.lastUpdate) > staleUpdateGap
+	first := !p.hasPos
 	advancing := p.hasPos && pos != p.lastPos
 	p.lastPos, p.hasPos = pos, true
-	playing := ready && (!buffering || advancing)
-	if p.paused || now.Sub(p.lastUpdate) > time.Second || playing {
+	playing := ready && (advancing || (!buffering && first))
+	if p.paused || stale || p.waitFrom.IsZero() || playing {
 		p.waitFrom = now
 		if errors.Is(p.err, errNoPicture) && playing {
 			p.err = nil
 		}
 	}
 	p.lastUpdate = now
-	if p.err == nil && now.Sub(p.waitFrom) > noPictureFor {
+	if p.err == nil && !p.paused && now.Sub(p.waitFrom) > noPictureFor {
 		p.err = errNoPicture
 	}
 }

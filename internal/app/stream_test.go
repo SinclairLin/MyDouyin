@@ -110,4 +110,67 @@ func TestStreamWatchDoesNotFailWhileAdvancingAndClearsRecoveredTimeout(t *testin
 	if p.Err() != nil {
 		t.Fatalf("expected errNoPicture to clear once playback resumed, got %v", p.Err())
 	}
+
+	// Even when Media Foundation does not flag buffering, a completely frozen
+	// playhead for >20s must surface errNoPicture so live auto-reconnect triggers.
+	freezeStart := stallStart.Add(24 * time.Second)
+	for i := 0; i <= 45; i++ {
+		now := freezeStart.Add(time.Duration(i) * 500 * time.Millisecond)
+		p.watchState(now, true, false, 26*time.Second)
+	}
+	if p.Err() != errNoPicture {
+		t.Fatalf("expected errNoPicture after frozen playhead with buffering=false, got %v", p.Err())
+	}
+}
+
+func TestStreamWatchNativeDetectsFrozenReadyLayer(t *testing.T) {
+	t0 := time.Date(2026, 11, 28, 12, 0, 0, 0, time.UTC)
+	p := &streamPlayer{native: true}
+
+	// Advancing position on a ready native layer must never fail.
+	for i := 0; i <= 50; i++ {
+		now := t0.Add(time.Duration(i) * 500 * time.Millisecond)
+		pos := time.Duration(i) * 500 * time.Millisecond
+		p.watchNative(now, true, true, false, false, pos, false)
+		if p.Err() != nil {
+			t.Fatalf("step %d: unexpected error while advancing: %v", i, p.Err())
+		}
+	}
+
+	// Frozen position on a ready native layer (e.g. CDN dropped HLS live stream)
+	// must trigger errNoPicture after noPictureFor.
+	freezeStart := t0.Add(26 * time.Second)
+	for i := 0; i <= 45; i++ {
+		now := freezeStart.Add(time.Duration(i) * 500 * time.Millisecond)
+		p.watchNative(now, true, true, false, false, 25*time.Second, false)
+	}
+	if p.Err() != errNoPicture {
+		t.Fatalf("expected errNoPicture after frozen ready native layer, got %v", p.Err())
+	}
+
+	// Position moving again clears transient errNoPicture.
+	p.watchNative(freezeStart.Add(23*time.Second), true, true, false, false, 26*time.Second, false)
+	if p.Err() != nil {
+		t.Fatalf("expected errNoPicture to clear once position resumed, got %v", p.Err())
+	}
+
+	// Hidden before first frame (e.g. modal dialog covering unready layer) must not fail.
+	p2 := &streamPlayer{native: true}
+	for i := 0; i <= 50; i++ {
+		now := t0.Add(time.Duration(i) * 500 * time.Millisecond)
+		p2.watchNative(now, true, false, true, false, 0, false)
+		if p2.Err() != nil {
+			t.Fatalf("hidden unready layer falsely errored at step %d: %v", i, p2.Err())
+		}
+	}
+
+	// Paused native layer must not fail even when position stays frozen.
+	p3 := &streamPlayer{native: true, paused: true}
+	for i := 0; i <= 50; i++ {
+		now := t0.Add(time.Duration(i) * 500 * time.Millisecond)
+		p3.watchNative(now, true, true, false, false, 10*time.Second, false)
+		if p3.Err() != nil {
+			t.Fatalf("paused native layer falsely errored at step %d: %v", i, p3.Err())
+		}
+	}
 }
